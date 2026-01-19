@@ -40,10 +40,10 @@ func main() {
 
 	// Tool: sql-select
 	selectTool := mcp.NewTool("sql-select",
-		mcp.WithDescription("Execute a SELECT SQL query against the Oracle database"),
+		mcp.WithDescription("Execute a SELECT SQL query against the Oracle database. Queries are limited to 1000 rows."),
 		mcp.WithString("query",
 			mcp.Required(),
-			mcp.Description("The SELECT SQL query to execute"),
+			mcp.Description("The SQL query to execute (SELECT or WITH ...)"),
 		),
 	)
 	s.AddTool(selectTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -57,11 +57,15 @@ func main() {
 			return mcp.NewToolResultError("query argument must be a string"), nil
 		}
 
-		if strings.TrimSpace(query) == "" {
+		trimmedQuery := strings.TrimSpace(query)
+		upperQuery := strings.ToUpper(trimmedQuery)
+		if trimmedQuery == "" {
 			return mcp.NewToolResultError("query cannot be empty"), nil
 		}
-		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "SELECT") {
-			return mcp.NewToolResultError("Only SELECT queries are allowed"), nil
+		
+		// Allow SELECT and WITH (Common Table Expressions)
+		if !strings.HasPrefix(upperQuery, "SELECT") && !strings.HasPrefix(upperQuery, "WITH") {
+			return mcp.NewToolResultError("Only SELECT or WITH queries are allowed"), nil
 		}
 
 		rows, err := db.QueryContext(ctx, query)
@@ -70,21 +74,37 @@ func main() {
 		}
 		defer rows.Close()
 
-		results, err := rowsToJSON(rows)
+		results, truncated, err := rowsToJSONLimited(rows, 1000)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
 		}
 
 		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
-		return mcp.NewToolResultText(string(jsonBytes)), nil
+		response := string(jsonBytes)
+		
+		if truncated {
+			response += "\n\n[WARNING: Result truncated to first 1000 rows for performance]"
+		}
+
+		return mcp.NewToolResultText(response), nil
 	})
 
 	// Tool: list-tables
 	listTablesTool := mcp.NewTool("list-tables",
-		mcp.WithDescription("List all tables accessible to the current user"),
+		mcp.WithDescription("List all tables accessible to the current user (excluding system tables)"),
 	)
 	s.AddTool(listTablesTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		query := "SELECT OWNER, TABLE_NAME FROM ALL_TABLES ORDER BY OWNER, TABLE_NAME"
+		// Filter out common Oracle system schemas to reduce noise
+		query := `
+			SELECT OWNER, TABLE_NAME 
+			FROM ALL_TABLES 
+			WHERE OWNER NOT IN (
+				'SYS', 'SYSTEM', 'XDB', 'CTXSYS', 'MDSYS', 'OLAPSYS', 'ORDSYS', 
+				'OUTLN', 'WMSYS', 'APPQOSSYS', 'DBSNMP', 'GSMADMIN_INTERNAL', 
+				'ORDDATA', 'LBACSYS', 'DVSYS', 'OJVMSYS'
+			)
+			ORDER BY OWNER, TABLE_NAME
+		`
 		rows, err := db.QueryContext(ctx, query)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
@@ -112,19 +132,22 @@ func main() {
 			mcp.Description("The name of the table"),
 		),
 	)
-		s.AddTool(schemaTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			args, ok := request.Params.Arguments.(map[string]interface{})
-			if !ok {
-				return mcp.NewToolResultError("arguments must be a map"), nil
-			}
-	
-			tableName, ok := args["table_name"].(string)
-			if !ok {
-				return mcp.NewToolResultError("table_name argument must be a string"), nil
-			}
-	
-			query := `SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE 
-	 FROM ALL_TAB_COLUMNS WHERE TABLE_NAME = UPPER(:1) ORDER BY COLUMN_ID`
+	s.AddTool(schemaTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		tableName, ok := args["table_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("table_name argument must be a string"), nil
+		}
+
+		// Included OWNER in selection and sorting to handle duplicate table names in different schemas
+		query := `SELECT OWNER, COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE 
+			FROM ALL_TAB_COLUMNS 
+			WHERE TABLE_NAME = UPPER(:1) 
+			ORDER BY OWNER, COLUMN_ID`
 		
 		rows, err := db.QueryContext(ctx, query, tableName)
 		if err != nil {
@@ -132,7 +155,7 @@ func main() {
 		}
 		defer rows.Close()
 
-		results, err := rowsToJSON(rows)
+		results, _, err := rowsToJSONLimited(rows, 5000) // Higher limit for schema
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
 		}
@@ -163,15 +186,24 @@ func initDB(cfg *Config) error {
 	return db.Ping()
 }
 
-// Helper: Convert sql.Rows to []map[string]interface{}
-func rowsToJSON(rows *sql.Rows) ([]map[string]interface{}, error) {
+// Helper: Convert sql.Rows to []map[string]interface{} with a hard limit
+func rowsToJSONLimited(rows *sql.Rows, limit int) ([]map[string]interface{}, bool, error) {
 	columns, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var results []map[string]interface{}
+	count := 0
+	truncated := false
+
 	for rows.Next() {
+		count++
+		if count > limit {
+			truncated = true
+			break
+		}
+
 		values := make([]interface{}, len(columns))
 		valuePtrs := make([]interface{}, len(columns))
 		for i := range values {
@@ -179,7 +211,7 @@ func rowsToJSON(rows *sql.Rows) ([]map[string]interface{}, error) {
 		}
 
 		if err := rows.Scan(valuePtrs...); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 
 		rowMap := make(map[string]interface{})
@@ -197,5 +229,5 @@ func rowsToJSON(rows *sql.Rows) ([]map[string]interface{}, error) {
 		}
 		results = append(results, rowMap)
 	}
-	return results, nil
+	return results, truncated, nil
 }
