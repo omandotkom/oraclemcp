@@ -97,13 +97,37 @@ To use this with the Claude Desktop app, add the following to your configuration
 ```json
 {
   "mcpServers": {
-    "oracle": {
+    "oracle-db": {
       "command": "c:/path/to/your/mcp_oracle.exe",
+      "args": [],
       "env": {
         "ORACLE_USER": "your_user",
         "ORACLE_PASSWORD": "your_password",
         "ORACLE_CONNECT_STRING": "localhost:1521/XEPDB1"
-      }
+      },
+      "disabled": false,
+      "autoApprove": [
+        "sql-select",
+        "list-tables",
+        "get-table-schema",
+        "list-constraints",
+        "get-constraint-columns",
+        "list-objects",
+        "get-object-source",
+        "describe-object",
+        "list-jobs",
+        "get-job-details",
+        "list-dependencies",
+        "list-views",
+        "get-view-definition",
+        "list-indexes",
+        "get-index-columns",
+        "list-sequences",
+        "list-triggers",
+        "list-types",
+        "get-type-attributes",
+        "list-synonyms"
+      ]
     }
   }
 }
