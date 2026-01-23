@@ -130,9 +130,28 @@ The application requires the following environment variables:
 
 ## Building
 
+### Quick Build
 ```bash
 go build -o mcp_oracle.exe .
 ```
+
+### Build & Release to GitHub
+To create a new release with the executable uploaded to GitHub:
+
+```powershell
+# Interactive mode - prompts for version
+.\release.ps1
+
+# Specify version directly
+.\release.ps1 -Version "v1.2.0"
+
+# Create as draft release
+.\release.ps1 -Version "v1.2.0" -Draft
+```
+
+**Prerequisites for releasing:**
+- [GitHub CLI](https://cli.github.com/) (`gh`) installed and authenticated
+- Run `gh auth login` if not already authenticated
 
 ## Usage with Claude Desktop
 
