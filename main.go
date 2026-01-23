@@ -1448,6 +1448,363 @@ func main() {
 		return mcp.NewToolResultText(response), nil
 	})
 
+	// Tool: get-job-run-history
+	getJobRunHistoryTool := mcp.NewTool("get-job-run-history",
+		mcp.WithDescription("Get the execution history of an Oracle Scheduler job including run times, status, and error messages. Use this to troubleshoot failed jobs."),
+		mcp.WithString("job_name",
+			mcp.Required(),
+			mcp.Description("The name of the job"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: The schema/owner name"),
+		),
+	)
+	s.AddTool(getJobRunHistoryTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		jobName, ok := args["job_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("job_name argument must be a string"), nil
+		}
+
+		owner, _ := args["owner"].(string)
+
+		query := `SELECT OWNER, JOB_NAME, LOG_ID, LOG_DATE, STATUS, 
+			ACTUAL_START_DATE, RUN_DURATION, INSTANCE_ID, SESSION_ID,
+			REQ_START_DATE, ADDITIONAL_INFO
+			FROM ALL_SCHEDULER_JOB_RUN_DETAILS
+			WHERE JOB_NAME = UPPER(:1)`
+
+		var rows *sql.Rows
+		var err error
+
+		if owner != "" {
+			query += ` AND OWNER = UPPER(:2) ORDER BY LOG_DATE DESC`
+			rows, err = db.QueryContext(ctx, query, jobName, owner)
+		} else {
+			query += ` ORDER BY LOG_DATE DESC`
+			rows, err = db.QueryContext(ctx, query, jobName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer rows.Close()
+
+		results, truncated, err := rowsToJSONLimited(rows, 100)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
+		}
+
+		if len(results) == 0 {
+			return mcp.NewToolResultText(fmt.Sprintf("No run history found for job '%s'", jobName)), nil
+		}
+
+		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
+		response := string(jsonBytes)
+		if truncated {
+			response += "\n\n[WARNING: Result truncated to last 100 runs]"
+		}
+		return mcp.NewToolResultText(response), nil
+	})
+
+	// Tool: get-table-comments
+	getTableCommentsTool := mcp.NewTool("get-table-comments",
+		mcp.WithDescription("Get comments/documentation for a table and its columns. Use this to understand the purpose of tables and columns."),
+		mcp.WithString("table_name",
+			mcp.Required(),
+			mcp.Description("The name of the table"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: The schema/owner name"),
+		),
+	)
+	s.AddTool(getTableCommentsTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		tableName, ok := args["table_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("table_name argument must be a string"), nil
+		}
+
+		owner, _ := args["owner"].(string)
+
+		// Get table comment
+		tableQuery := `SELECT OWNER, TABLE_NAME, TABLE_TYPE, COMMENTS 
+			FROM ALL_TAB_COMMENTS 
+			WHERE TABLE_NAME = UPPER(:1)`
+
+		var tableRows *sql.Rows
+		var err error
+
+		if owner != "" {
+			tableQuery += ` AND OWNER = UPPER(:2)`
+			tableRows, err = db.QueryContext(ctx, tableQuery, tableName, owner)
+		} else {
+			tableRows, err = db.QueryContext(ctx, tableQuery, tableName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer tableRows.Close()
+
+		tableComments, _, _ := rowsToJSONLimited(tableRows, 10)
+
+		// Get column comments
+		colQuery := `SELECT OWNER, TABLE_NAME, COLUMN_NAME, COMMENTS 
+			FROM ALL_COL_COMMENTS 
+			WHERE TABLE_NAME = UPPER(:1) AND COMMENTS IS NOT NULL`
+
+		var colRows *sql.Rows
+
+		if owner != "" {
+			colQuery += ` AND OWNER = UPPER(:2) ORDER BY COLUMN_NAME`
+			colRows, err = db.QueryContext(ctx, colQuery, tableName, owner)
+		} else {
+			colQuery += ` ORDER BY OWNER, COLUMN_NAME`
+			colRows, err = db.QueryContext(ctx, colQuery, tableName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer colRows.Close()
+
+		colComments, _, _ := rowsToJSONLimited(colRows, 500)
+
+		result := map[string]interface{}{
+			"table_comments":  tableComments,
+			"column_comments": colComments,
+		}
+
+		jsonBytes, _ := json.MarshalIndent(result, "", "  ")
+		return mcp.NewToolResultText(string(jsonBytes)), nil
+	})
+
+	// Tool: search-columns
+	searchColumnsTool := mcp.NewTool("search-columns",
+		mcp.WithDescription("Search for column names across all tables. Use this to find tables that contain a specific column (e.g., find all tables with 'EMPLOYEE_ID')."),
+		mcp.WithString("column_name",
+			mcp.Required(),
+			mcp.Description("The column name to search for (supports partial match, case-insensitive)"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: Filter by schema/owner name"),
+		),
+	)
+	s.AddTool(searchColumnsTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		columnName, ok := args["column_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("column_name argument must be a string"), nil
+		}
+
+		owner, _ := args["owner"].(string)
+
+		query := `SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE, DATA_LENGTH, NULLABLE
+			FROM ALL_TAB_COLUMNS
+			WHERE UPPER(COLUMN_NAME) LIKE UPPER('%' || :1 || '%')
+			AND OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'CTXSYS', 'MDSYS', 'OLAPSYS', 'ORDSYS', 
+				'OUTLN', 'WMSYS', 'APPQOSSYS', 'DBSNMP', 'GSMADMIN_INTERNAL', 
+				'ORDDATA', 'LBACSYS', 'DVSYS', 'OJVMSYS')`
+
+		var params []interface{}
+		params = append(params, columnName)
+		paramIdx := 2
+
+		if owner != "" {
+			query += fmt.Sprintf(` AND OWNER = UPPER(:%d)`, paramIdx)
+			params = append(params, owner)
+		}
+		query += ` ORDER BY OWNER, TABLE_NAME, COLUMN_NAME`
+
+		rows, err := db.QueryContext(ctx, query, params...)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer rows.Close()
+
+		results, truncated, err := rowsToJSONLimited(rows, 500)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
+		}
+
+		if len(results) == 0 {
+			return mcp.NewToolResultText(fmt.Sprintf("No columns found matching '%s'", columnName)), nil
+		}
+
+		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
+		response := string(jsonBytes)
+		if truncated {
+			response += "\n\n[WARNING: Result truncated to first 500 matches]"
+		}
+		return mcp.NewToolResultText(response), nil
+	})
+
+	// Tool: list-sessions
+	listSessionsTool := mcp.NewTool("list-sessions",
+		mcp.WithDescription("List active database sessions. Use this to monitor who is connected and what they are doing. Requires SELECT privilege on V$SESSION."),
+		mcp.WithString("username",
+			mcp.Description("Optional: Filter by database username"),
+		),
+		mcp.WithString("status",
+			mcp.Description("Optional: Filter by status (ACTIVE, INACTIVE, KILLED, etc.)"),
+		),
+	)
+	s.AddTool(listSessionsTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var username, status string
+		if args, ok := request.Params.Arguments.(map[string]interface{}); ok && args != nil {
+			username, _ = args["username"].(string)
+			status, _ = args["status"].(string)
+		}
+
+		query := `SELECT SID, SERIAL#, USERNAME, STATUS, OSUSER, MACHINE, PROGRAM, 
+			MODULE, ACTION, LOGON_TIME, LAST_CALL_ET, SQL_ID, EVENT, WAIT_CLASS,
+			BLOCKING_SESSION, BLOCKING_SESSION_STATUS
+			FROM V$SESSION
+			WHERE TYPE = 'USER'`
+
+		var params []interface{}
+		paramIdx := 1
+
+		if username != "" {
+			query += fmt.Sprintf(` AND USERNAME = UPPER(:%d)`, paramIdx)
+			params = append(params, username)
+			paramIdx++
+		}
+		if status != "" {
+			query += fmt.Sprintf(` AND STATUS = UPPER(:%d)`, paramIdx)
+			params = append(params, status)
+		}
+		query += ` ORDER BY USERNAME, SID`
+
+		rows, err := db.QueryContext(ctx, query, params...)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v. You may not have SELECT privilege on V$SESSION.", err)), nil
+		}
+		defer rows.Close()
+
+		results, truncated, err := rowsToJSONLimited(rows, 200)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
+		}
+
+		if len(results) == 0 {
+			return mcp.NewToolResultText("No sessions found matching criteria"), nil
+		}
+
+		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
+		response := string(jsonBytes)
+		if truncated {
+			response += "\n\n[WARNING: Result truncated to first 200 sessions]"
+		}
+		return mcp.NewToolResultText(response), nil
+	})
+
+	// Tool: get-table-relationships
+	getTableRelationshipsTool := mcp.NewTool("get-table-relationships",
+		mcp.WithDescription("Get all foreign key relationships for a table - both incoming (tables that reference this table) and outgoing (tables this table references). Use this to understand table dependencies and ERD."),
+		mcp.WithString("table_name",
+			mcp.Required(),
+			mcp.Description("The name of the table"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: The schema/owner name"),
+		),
+	)
+	s.AddTool(getTableRelationshipsTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		tableName, ok := args["table_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("table_name argument must be a string"), nil
+		}
+
+		owner, _ := args["owner"].(string)
+
+		// Outgoing FK (this table references other tables)
+		outQuery := `SELECT c.OWNER, c.TABLE_NAME, c.CONSTRAINT_NAME, 
+			cc.COLUMN_NAME AS FK_COLUMN,
+			c.R_OWNER AS REFERENCED_OWNER, 
+			rc.TABLE_NAME AS REFERENCED_TABLE,
+			rcc.COLUMN_NAME AS REFERENCED_COLUMN
+			FROM ALL_CONSTRAINTS c
+			JOIN ALL_CONS_COLUMNS cc ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+			JOIN ALL_CONSTRAINTS rc ON c.R_OWNER = rc.OWNER AND c.R_CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+			JOIN ALL_CONS_COLUMNS rcc ON rc.OWNER = rcc.OWNER AND rc.CONSTRAINT_NAME = rcc.CONSTRAINT_NAME
+			WHERE c.CONSTRAINT_TYPE = 'R'
+			AND c.TABLE_NAME = UPPER(:1)`
+
+		var outRows *sql.Rows
+		var err error
+
+		if owner != "" {
+			outQuery += ` AND c.OWNER = UPPER(:2) ORDER BY c.CONSTRAINT_NAME`
+			outRows, err = db.QueryContext(ctx, outQuery, tableName, owner)
+		} else {
+			outQuery += ` ORDER BY c.OWNER, c.CONSTRAINT_NAME`
+			outRows, err = db.QueryContext(ctx, outQuery, tableName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer outRows.Close()
+
+		outgoing, _, _ := rowsToJSONLimited(outRows, 100)
+
+		// Incoming FK (other tables reference this table)
+		inQuery := `SELECT c.OWNER AS REFERENCING_OWNER, c.TABLE_NAME AS REFERENCING_TABLE, 
+			c.CONSTRAINT_NAME, cc.COLUMN_NAME AS FK_COLUMN,
+			rc.OWNER AS REFERENCED_OWNER, rc.TABLE_NAME AS REFERENCED_TABLE,
+			rcc.COLUMN_NAME AS REFERENCED_COLUMN
+			FROM ALL_CONSTRAINTS c
+			JOIN ALL_CONS_COLUMNS cc ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME
+			JOIN ALL_CONSTRAINTS rc ON c.R_OWNER = rc.OWNER AND c.R_CONSTRAINT_NAME = rc.CONSTRAINT_NAME
+			JOIN ALL_CONS_COLUMNS rcc ON rc.OWNER = rcc.OWNER AND rc.CONSTRAINT_NAME = rcc.CONSTRAINT_NAME
+			WHERE c.CONSTRAINT_TYPE = 'R'
+			AND rc.TABLE_NAME = UPPER(:1)`
+
+		var inRows *sql.Rows
+
+		if owner != "" {
+			inQuery += ` AND rc.OWNER = UPPER(:2) ORDER BY c.TABLE_NAME`
+			inRows, err = db.QueryContext(ctx, inQuery, tableName, owner)
+		} else {
+			inQuery += ` ORDER BY c.OWNER, c.TABLE_NAME`
+			inRows, err = db.QueryContext(ctx, inQuery, tableName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer inRows.Close()
+
+		incoming, _, _ := rowsToJSONLimited(inRows, 100)
+
+		result := map[string]interface{}{
+			"outgoing_references": outgoing,
+			"incoming_references": incoming,
+		}
+
+		jsonBytes, _ := json.MarshalIndent(result, "", "  ")
+		return mcp.NewToolResultText(string(jsonBytes)), nil
+	})
+
 	// 5. Start Server (Stdio)
 	stdioServer := server.NewStdioServer(s)
 	if err := stdioServer.Listen(context.Background(), os.Stdin, os.Stdout); err != nil {

@@ -6,7 +6,29 @@ It uses the standard **Stdio** transport, meaning it is designed to be run direc
 
 ## 🔒 Security Note
 
-**This server is strictly READ-ONLY.** It cannot modify any data or objects in your Oracle database. All tools only perform SELECT queries against Oracle's data dictionary views.
+**This server is strictly READ-ONLY.** It is designed with data safety as the top priority.
+
+### ✅ What This Server CAN Do:
+- Execute `SELECT` queries against your data
+- Read Oracle's data dictionary views (`ALL_*`, `DBA_*`, `V$*`)
+- View PL/SQL source code from `ALL_SOURCE`
+- Retrieve DDL scripts using `DBMS_METADATA.GET_DDL`
+- Generate execution plans (stores temporary data in `PLAN_TABLE`, then cleans up)
+
+### ❌ What This Server CANNOT Do:
+- **No INSERT, UPDATE, DELETE** — Cannot modify any table data
+- **No CREATE, ALTER, DROP** — Cannot change database schema
+- **No EXECUTE** — Cannot run stored procedures or functions
+- **No GRANT, REVOKE** — Cannot change privileges
+- **No TRUNCATE, MERGE** — Cannot perform any data manipulation
+
+### 🛡️ How We Ensure Read-Only Safety:
+1. **Query Validation**: The `sql-select` tool explicitly validates that queries start with `SELECT` or `WITH` before execution
+2. **Dictionary Views Only**: All other tools query Oracle's read-only data dictionary views
+3. **No DDL Execution**: DDL is only *retrieved* as text, never executed
+4. **Temporary Data Cleanup**: Any temporary data (like execution plans) is immediately deleted after use
+
+> **Note**: For additional security, you can connect with a database user that only has `SELECT` privileges on the required dictionary views. This provides defense-in-depth at the database level.
 
 ## Features
 
@@ -74,10 +96,23 @@ It uses the standard **Stdio** transport, meaning it is designed to be run direc
 | Tool | Description |
 |------|-------------|
 | `search-source` | Search for text within PL/SQL source code to find where tables, columns, or variables are used |
+| `search-columns` | Search for column names across all tables (find all tables with a specific column) |
 | `get-ddl` | Get the full SQL CREATE script (DDL) for any object using DBMS_METADATA |
 | `explain-plan` | Get the execution plan for a SQL query to analyze performance |
 | `get-table-stats` | Get optimizer statistics for a table (row count, last analyzed, size) |
 | `list-invalid-objects` | List all database objects with INVALID status that need recompilation |
+
+### 📝 Documentation Tools
+| Tool | Description |
+|------|-------------|
+| `get-table-comments` | Get comments/documentation for a table and its columns |
+| `get-table-relationships` | Get all foreign key relationships for a table (incoming and outgoing) |
+
+### 📊 Monitoring Tools
+| Tool | Description |
+|------|-------------|
+| `list-sessions` | List active database sessions (requires V$SESSION privilege) |
+| `get-job-run-history` | Get execution history of a scheduler job (status, duration, errors) |
 
 ## Prerequisites
 
@@ -137,10 +172,15 @@ To use this with the Claude Desktop app, add the following to your configuration
         "get-type-attributes",
         "list-synonyms",
         "search-source",
+        "search-columns",
         "get-ddl",
         "explain-plan",
         "get-table-stats",
-        "list-invalid-objects"
+        "list-invalid-objects",
+        "get-table-comments",
+        "get-table-relationships",
+        "list-sessions",
+        "get-job-run-history"
       ]
     }
   }
