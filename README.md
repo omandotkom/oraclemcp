@@ -1,15 +1,74 @@
 # Oracle MCP Server (Go)
 
-This is a Model Context Protocol (MCP) server for Oracle databases, written in Go. It allows LLMs (like Claude) to interact with your Oracle database to inspect schemas and execute read-only queries.
+This is a Model Context Protocol (MCP) server for Oracle databases, written in Go. It allows LLMs (like Claude) to interact with your Oracle database to inspect schemas, view PL/SQL source code, and execute **read-only** queries.
 
 It uses the standard **Stdio** transport, meaning it is designed to be run directly by an MCP client (like Claude Desktop or an MCP-enabled IDE extension).
 
+## 🔒 Security Note
+
+**This server is strictly READ-ONLY.** It cannot modify any data or objects in your Oracle database. All tools only perform SELECT queries against Oracle's data dictionary views.
+
 ## Features
 
-*   **Tools:**
-    *   `sql-select`: Execute arbitrary `SELECT` queries.
-    *   `list-tables`: List all accessible tables.
-    *   `get-table-schema`: Get column definitions for a specific table.
+### 📊 Table & Schema Tools
+| Tool | Description |
+|------|-------------|
+| `sql-select` | Execute arbitrary `SELECT` or `WITH` queries (limited to 1000 rows) |
+| `list-tables` | List all accessible tables (excluding system schemas) |
+| `get-table-schema` | Get column definitions for a specific table |
+| `list-constraints` | List all constraints for a table (PK, FK, Unique, Check) |
+| `get-constraint-columns` | Get the columns that make up a constraint |
+
+### 🔧 PL/SQL Objects Tools  
+| Tool | Description |
+|------|-------------|
+| `list-objects` | List Oracle objects by type (PROCEDURE, FUNCTION, PACKAGE, TYPE, etc.) |
+| `get-object-source` | Get PL/SQL source code for procedures, functions, packages, types, triggers |
+| `describe-object` | Get comprehensive info about any Oracle object (like SQL*Plus DESCRIBE) |
+
+### 📅 Scheduler Jobs Tools
+| Tool | Description |
+|------|-------------|
+| `list-jobs` | List all Oracle Scheduler jobs |
+| `get-job-details` | Get detailed information about a specific job |
+
+### 🔗 Dependencies Tools
+| Tool | Description |
+|------|-------------|
+| `list-dependencies` | List what objects depend on or are used by a given object |
+
+### 👁️ Views Tools
+| Tool | Description |
+|------|-------------|
+| `list-views` | List all views accessible to the current user |
+| `get-view-definition` | Get the SQL definition of a view |
+
+### 📇 Index Tools
+| Tool | Description |
+|------|-------------|
+| `list-indexes` | List all indexes, optionally filtered by table |
+| `get-index-columns` | Get the columns that make up an index |
+
+### 🔢 Sequence Tools
+| Tool | Description |
+|------|-------------|
+| `list-sequences` | List all sequences accessible to the current user |
+
+### ⚡ Trigger Tools
+| Tool | Description |
+|------|-------------|
+| `list-triggers` | List all triggers, optionally filtered by table |
+
+### 🏷️ Type Tools
+| Tool | Description |
+|------|-------------|
+| `list-types` | List all user-defined types (object types, collection types) |
+| `get-type-attributes` | Get the attributes (fields) of a user-defined type |
+
+### 🔄 Synonym Tools
+| Tool | Description |
+|------|-------------|
+| `list-synonyms` | List all synonyms accessible to the current user |
 
 ## Prerequisites
 
@@ -60,6 +119,44 @@ If you are developing a VS Code extension that acts as an MCP client:
 2.  Set the environment variables in the process options.
 3.  Communicate via `stdin` and `stdout` using the MCP JSON-RPC protocol.
 
+## Tool Examples
+
+### Query Data
+```
+Tool: sql-select
+Arguments: {"query": "SELECT * FROM employees WHERE department_id = 10"}
+```
+
+### List All Procedures
+```
+Tool: list-objects
+Arguments: {"object_type": "PROCEDURE", "owner": "HR"}
+```
+
+### Get Source Code
+```
+Tool: get-object-source
+Arguments: {"object_name": "CALCULATE_SALARY", "object_type": "PROCEDURE", "owner": "HR"}
+```
+
+### List Jobs
+```
+Tool: list-jobs
+Arguments: {"owner": "MYSCHEMA"}
+```
+
+### Find Dependencies
+```
+Tool: list-dependencies
+Arguments: {"object_name": "MY_PACKAGE", "direction": "used_by"}
+```
+
+### Get Table Constraints
+```
+Tool: list-constraints
+Arguments: {"table_name": "EMPLOYEES", "owner": "HR"}
+```
+
 ## Manual Testing (CLI)
 
 You can verify the server starts by running it, but it will hang waiting for JSON-RPC input on stdin.
@@ -70,3 +167,14 @@ $env:ORACLE_PASSWORD="password"
 $env:ORACLE_CONNECT_STRING="localhost:1521/xe"
 .\mcp_oracle.exe
 ```
+
+## MCP Protocol
+
+This server implements the Model Context Protocol (MCP) specification:
+
+- **Transport**: Stdio (stdin/stdout)
+- **Protocol**: JSON-RPC 2.0
+- **Discovery**: Supports `tools/list` for automatic tool discovery
+- **Execution**: Supports `tools/call` for tool execution
+
+When an AI agent connects, it will automatically discover all available tools via the `tools/list` method.
