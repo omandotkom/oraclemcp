@@ -70,6 +70,15 @@ It uses the standard **Stdio** transport, meaning it is designed to be run direc
 |------|-------------|
 | `list-synonyms` | List all synonyms accessible to the current user |
 
+### 🔍 Search & Analysis Tools
+| Tool | Description |
+|------|-------------|
+| `search-source` | Search for text within PL/SQL source code to find where tables, columns, or variables are used |
+| `get-ddl` | Get the full SQL CREATE script (DDL) for any object using DBMS_METADATA |
+| `explain-plan` | Get the execution plan for a SQL query to analyze performance |
+| `get-table-stats` | Get optimizer statistics for a table (row count, last analyzed, size) |
+| `list-invalid-objects` | List all database objects with INVALID status that need recompilation |
+
 ## Prerequisites
 
 *   **Go (1.18+):** To build the application.
@@ -126,7 +135,12 @@ To use this with the Claude Desktop app, add the following to your configuration
         "list-triggers",
         "list-types",
         "get-type-attributes",
-        "list-synonyms"
+        "list-synonyms",
+        "search-source",
+        "get-ddl",
+        "explain-plan",
+        "get-table-stats",
+        "list-invalid-objects"
       ]
     }
   }

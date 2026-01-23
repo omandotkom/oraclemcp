@@ -1138,6 +1138,316 @@ func main() {
 		return mcp.NewToolResultText(string(jsonBytes)), nil
 	})
 
+	// Tool: search-source
+	searchSourceTool := mcp.NewTool("search-source",
+		mcp.WithDescription("Search for text within PL/SQL source code (procedures, functions, packages, triggers). Use this to find where a table, column, or variable is used."),
+		mcp.WithString("search_text",
+			mcp.Required(),
+			mcp.Description("The text to search for in source code (case-insensitive)"),
+		),
+		mcp.WithString("object_type",
+			mcp.Description("Optional: Filter by object type (PROCEDURE, FUNCTION, PACKAGE, PACKAGE BODY, TRIGGER, TYPE, TYPE BODY)"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: Filter by schema/owner name"),
+		),
+	)
+	s.AddTool(searchSourceTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		searchText, ok := args["search_text"].(string)
+		if !ok {
+			return mcp.NewToolResultError("search_text argument must be a string"), nil
+		}
+
+		objectType, _ := args["object_type"].(string)
+		owner, _ := args["owner"].(string)
+
+		query := `SELECT DISTINCT OWNER, NAME, TYPE, LINE, TEXT
+			FROM ALL_SOURCE
+			WHERE UPPER(TEXT) LIKE UPPER('%' || :1 || '%')
+			AND OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'CTXSYS', 'MDSYS', 'OLAPSYS', 'ORDSYS', 
+				'OUTLN', 'WMSYS', 'APPQOSSYS', 'DBSNMP', 'GSMADMIN_INTERNAL', 
+				'ORDDATA', 'LBACSYS', 'DVSYS', 'OJVMSYS')`
+
+		params := []interface{}{searchText}
+		paramIdx := 2
+
+		if objectType != "" {
+			query += fmt.Sprintf(` AND TYPE = UPPER(:%d)`, paramIdx)
+			params = append(params, objectType)
+			paramIdx++
+		}
+		if owner != "" {
+			query += fmt.Sprintf(` AND OWNER = UPPER(:%d)`, paramIdx)
+			params = append(params, owner)
+		}
+		query += ` ORDER BY OWNER, NAME, TYPE, LINE`
+
+		rows, err := db.QueryContext(ctx, query, params...)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer rows.Close()
+
+		results, truncated, err := rowsToJSONLimited(rows, 500)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
+		}
+
+		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
+		response := string(jsonBytes)
+		if truncated {
+			response += "\n\n[WARNING: Result truncated to first 500 matches. Please narrow your search.]"
+		}
+		return mcp.NewToolResultText(response), nil
+	})
+
+	// Tool: get-ddl
+	getDDLTool := mcp.NewTool("get-ddl",
+		mcp.WithDescription("Get the full SQL CREATE script (DDL) for any database object using DBMS_METADATA. Use this to see complete object definitions including storage parameters, partitions, or to recreate/migrate objects."),
+		mcp.WithString("object_type",
+			mcp.Required(),
+			mcp.Description("The type of object (TABLE, INDEX, VIEW, SEQUENCE, TRIGGER, PROCEDURE, FUNCTION, PACKAGE, SYNONYM, TYPE)"),
+		),
+		mcp.WithString("object_name",
+			mcp.Required(),
+			mcp.Description("The name of the object"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: The schema/owner name. Defaults to current user."),
+		),
+	)
+	s.AddTool(getDDLTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		objectType, ok := args["object_type"].(string)
+		if !ok {
+			return mcp.NewToolResultError("object_type argument must be a string"), nil
+		}
+
+		objectName, ok := args["object_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("object_name argument must be a string"), nil
+		}
+
+		owner, _ := args["owner"].(string)
+
+		var query string
+		var rows *sql.Rows
+		var err error
+
+		if owner != "" {
+			query = `SELECT DBMS_METADATA.GET_DDL(UPPER(:1), UPPER(:2), UPPER(:3)) AS DDL FROM DUAL`
+			rows, err = db.QueryContext(ctx, query, objectType, objectName, owner)
+		} else {
+			query = `SELECT DBMS_METADATA.GET_DDL(UPPER(:1), UPPER(:2)) AS DDL FROM DUAL`
+			rows, err = db.QueryContext(ctx, query, objectType, objectName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v. Check if object exists and you have privileges.", err)), nil
+		}
+		defer rows.Close()
+
+		var ddl string
+		if rows.Next() {
+			if err := rows.Scan(&ddl); err != nil {
+				return mcp.NewToolResultError(fmt.Sprintf("Error reading DDL: %v", err)), nil
+			}
+		}
+
+		if ddl == "" {
+			return mcp.NewToolResultText(fmt.Sprintf("No DDL found for %s '%s'", objectType, objectName)), nil
+		}
+
+		return mcp.NewToolResultText(ddl), nil
+	})
+
+	// Tool: explain-plan
+	explainPlanTool := mcp.NewTool("explain-plan",
+		mcp.WithDescription("Get the execution plan for a SQL query without running it. Use this to analyze query performance and check if indexes are being used."),
+		mcp.WithString("query",
+			mcp.Required(),
+			mcp.Description("The SQL query to analyze (SELECT, INSERT, UPDATE, DELETE)"),
+		),
+	)
+	s.AddTool(explainPlanTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		query, ok := args["query"].(string)
+		if !ok {
+			return mcp.NewToolResultError("query argument must be a string"), nil
+		}
+
+		// Use EXPLAIN PLAN with a unique statement ID
+		stmtID := fmt.Sprintf("MCP_%d", os.Getpid())
+
+		// Clean up any previous plan with same ID
+		_, _ = db.ExecContext(ctx, "DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = :1", stmtID)
+
+		// Generate explain plan
+		explainSQL := fmt.Sprintf("EXPLAIN PLAN SET STATEMENT_ID = '%s' FOR %s", stmtID, query)
+		_, err := db.ExecContext(ctx, explainSQL)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error generating explain plan: %v", err)), nil
+		}
+
+		// Retrieve the plan using DBMS_XPLAN
+		planQuery := `SELECT PLAN_TABLE_OUTPUT FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', :1, 'TYPICAL'))`
+		rows, err := db.QueryContext(ctx, planQuery, stmtID)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error retrieving plan: %v", err)), nil
+		}
+		defer rows.Close()
+
+		var planLines []string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				continue
+			}
+			planLines = append(planLines, line)
+		}
+
+		// Clean up
+		_, _ = db.ExecContext(ctx, "DELETE FROM PLAN_TABLE WHERE STATEMENT_ID = :1", stmtID)
+
+		if len(planLines) == 0 {
+			return mcp.NewToolResultText("No execution plan generated"), nil
+		}
+
+		return mcp.NewToolResultText(strings.Join(planLines, "\n")), nil
+	})
+
+	// Tool: get-table-stats
+	getTableStatsTool := mcp.NewTool("get-table-stats",
+		mcp.WithDescription("Get optimizer statistics for a table including row count, last analyzed date, and size. Use this to check if statistics are up-to-date for query optimization."),
+		mcp.WithString("table_name",
+			mcp.Required(),
+			mcp.Description("The name of the table"),
+		),
+		mcp.WithString("owner",
+			mcp.Description("Optional: The schema/owner name"),
+		),
+	)
+	s.AddTool(getTableStatsTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args, ok := request.Params.Arguments.(map[string]interface{})
+		if !ok {
+			return mcp.NewToolResultError("arguments must be a map"), nil
+		}
+
+		tableName, ok := args["table_name"].(string)
+		if !ok {
+			return mcp.NewToolResultError("table_name argument must be a string"), nil
+		}
+
+		owner, _ := args["owner"].(string)
+
+		query := `SELECT t.OWNER, t.TABLE_NAME, t.NUM_ROWS, t.BLOCKS, t.AVG_ROW_LEN,
+			t.LAST_ANALYZED, t.PARTITIONED, t.TEMPORARY, t.COMPRESSION,
+			t.TABLESPACE_NAME, t.STATUS
+			FROM ALL_TABLES t
+			WHERE t.TABLE_NAME = UPPER(:1)`
+
+		var rows *sql.Rows
+		var err error
+
+		if owner != "" {
+			query += ` AND t.OWNER = UPPER(:2)`
+			rows, err = db.QueryContext(ctx, query, tableName, owner)
+		} else {
+			rows, err = db.QueryContext(ctx, query, tableName)
+		}
+
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer rows.Close()
+
+		results, _, err := rowsToJSONLimited(rows, 100)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
+		}
+
+		if len(results) == 0 {
+			return mcp.NewToolResultText(fmt.Sprintf("No statistics found for table '%s'", tableName)), nil
+		}
+
+		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
+		return mcp.NewToolResultText(string(jsonBytes)), nil
+	})
+
+	// Tool: list-invalid-objects
+	listInvalidObjectsTool := mcp.NewTool("list-invalid-objects",
+		mcp.WithDescription("List all database objects with INVALID status that need to be recompiled. Objects become invalid after DDL changes to dependent objects."),
+		mcp.WithString("owner",
+			mcp.Description("Optional: Filter by schema/owner name"),
+		),
+		mcp.WithString("object_type",
+			mcp.Description("Optional: Filter by object type (PROCEDURE, FUNCTION, PACKAGE, PACKAGE BODY, VIEW, TRIGGER, TYPE)"),
+		),
+	)
+	s.AddTool(listInvalidObjectsTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var owner, objectType string
+		if args, ok := request.Params.Arguments.(map[string]interface{}); ok && args != nil {
+			owner, _ = args["owner"].(string)
+			objectType, _ = args["object_type"].(string)
+		}
+
+		query := `SELECT OWNER, OBJECT_NAME, OBJECT_TYPE, CREATED, LAST_DDL_TIME
+			FROM ALL_OBJECTS
+			WHERE STATUS = 'INVALID'
+			AND OWNER NOT IN ('SYS', 'SYSTEM', 'XDB', 'CTXSYS', 'MDSYS', 'OLAPSYS', 'ORDSYS', 
+				'OUTLN', 'WMSYS', 'APPQOSSYS', 'DBSNMP', 'GSMADMIN_INTERNAL', 
+				'ORDDATA', 'LBACSYS', 'DVSYS', 'OJVMSYS')`
+
+		var params []interface{}
+		paramIdx := 1
+
+		if owner != "" {
+			query += fmt.Sprintf(` AND OWNER = UPPER(:%d)`, paramIdx)
+			params = append(params, owner)
+			paramIdx++
+		}
+		if objectType != "" {
+			query += fmt.Sprintf(` AND OBJECT_TYPE = UPPER(:%d)`, paramIdx)
+			params = append(params, objectType)
+		}
+		query += ` ORDER BY OWNER, OBJECT_TYPE, OBJECT_NAME`
+
+		rows, err := db.QueryContext(ctx, query, params...)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Database error: %v", err)), nil
+		}
+		defer rows.Close()
+
+		results, truncated, err := rowsToJSONLimited(rows, 1000)
+		if err != nil {
+			return mcp.NewToolResultError(fmt.Sprintf("Error processing rows: %v", err)), nil
+		}
+
+		if len(results) == 0 {
+			return mcp.NewToolResultText("No invalid objects found. All objects are valid."), nil
+		}
+
+		jsonBytes, _ := json.MarshalIndent(results, "", "  ")
+		response := string(jsonBytes)
+		if truncated {
+			response += "\n\n[WARNING: Result truncated to first 1000 rows]"
+		}
+		return mcp.NewToolResultText(response), nil
+	})
+
 	// 5. Start Server (Stdio)
 	stdioServer := server.NewStdioServer(s)
 	if err := stdioServer.Listen(context.Background(), os.Stdin, os.Stdout); err != nil {
